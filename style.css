@@ -1,3 +1,4 @@
+[hidden] { display: none !important; }
 :root {
   --pink: #d63384; --pink-dark: #a61e63; --bg: #f6f6f8; --card: #fff; --text: #1c1c1e; --muted: #6b6b73;
   --red: #d92d20; --red-bg: #fde8e7; --amber: #b54708; --amber-bg: #fef0c7; --green: #067647; --green-bg: #dcfae6;
