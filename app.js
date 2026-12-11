@@ -1,0 +1,526 @@
+/* Pink Bird Fleet — vehicle, trailer and machine maintenance.
+   Plain JavaScript, no build step. Data lives in Supabase (row level security: team members only). */
+'use strict';
+
+const cfg = window.APP_CONFIG;
+const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_KEY, {
+  auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
+});
+
+const $view = document.getElementById('view');
+const $title = document.getElementById('title');
+const $back = document.getElementById('back');
+const $tabs = document.getElementById('tabs');
+
+const S = { user: null, me: null, units: [], status: [], openTrips: [], idle: [], checklist: [], loadedAt: 0 };
+
+// ---------- helpers ----------
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = (v, d = 0) => (v === null || v === undefined || v === '') ? '—' : Number(v).toLocaleString('en-US', { maximumFractionDigits: d === 0 ? 1 : d });
+const fmtDate = (d) => d ? new Date(String(d).length === 10 ? d + 'T12:00:00' : d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—';
+const todayISO = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+const unitById = (id) => S.units.find((u) => u.id === id);
+const isTruck = (u) => u && u.checklist_group === 'truck';
+const isTrailer = (u) => u && u.category === 'trailer';
+const STATUS_LABEL = { overdue: 'Overdue', due_soon: 'Due soon', ok: 'OK', unknown: 'Unknown' };
+const RANK = { overdue: 0, due_soon: 1, unknown: 2, ok: 3 };
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), 2600);
+}
+function setTitle(text, showBack) { $title.textContent = text; $back.hidden = !showBack; }
+$back.onclick = () => history.length > 1 ? history.back() : (location.hash = '#/home');
+
+function dueText(s) {
+  const bits = [];
+  if (s.due_miles != null) bits.push(num(s.due_miles) + ' mi');
+  if (s.due_hours != null) bits.push(num(s.due_hours) + ' h');
+  if (s.due_on) bits.push(fmtDate(s.due_on));
+  return bits.length ? 'Due at ' + bits.join(' or ') : 'Last done unknown';
+}
+function remainingText(s, u) {
+  const bits = [];
+  if (s.due_miles != null && u && u.current_miles != null) bits.push(num(s.due_miles - u.current_miles) + ' mi left');
+  if (s.due_hours != null && u && u.current_hours != null) bits.push(num(s.due_hours - u.current_hours) + ' h left');
+  if (s.due_on) { const days = Math.round((new Date(s.due_on + 'T12:00:00') - new Date()) / 86400000); bits.push(days >= 0 ? days + ' days left' : -days + ' days late'); }
+  return bits.join(' · ');
+}
+function readingText(u) {
+  const bits = [];
+  if (u.tracks_miles && u.current_miles != null) bits.push(num(u.current_miles) + (isTrailer(u) ? ' trip mi' : ' mi'));
+  if (u.tracks_hours && u.current_hours != null) bits.push(num(u.current_hours) + ' h');
+  if (!bits.length) bits.push(u.tracks_miles || u.tracks_hours ? 'No reading yet' : 'Tracked by date');
+  return bits.join(' · ');
+}
+function unitWorst(u) {
+  let worst = 'ok';
+  for (const s of S.status) if (s.unit_id === u.id && RANK[s.status] < RANK[worst]) worst = s.status;
+  return worst;
+}
+function openTripFor(unitId) { return S.openTrips.find((t) => t.vehicle_id === unitId || t.trailer_id === unitId); }
+
+// ---------- data ----------
+async function loadAll() {
+  const [units, status, trips, idle, checklist] = await Promise.all([
+    sb.from('units').select('*').eq('active', true).order('sort_order'),
+    sb.from('service_status').select('*'),
+    sb.from('trips').select('*').is('in_at', null).order('out_at', { ascending: false }),
+    sb.from('idle_units').select('*'),
+    sb.from('checklist_items').select('*').eq('active', true).order('sort_order')
+  ]);
+  for (const r of [units, status, trips, idle, checklist]) if (r.error) throw r.error;
+  S.units = units.data; S.status = status.data; S.openTrips = trips.data; S.idle = idle.data; S.checklist = checklist.data;
+  S.loadedAt = Date.now();
+  document.getElementById('sync').textContent = '';
+}
+
+// ---------- auth ----------
+async function boot() {
+  const { data } = await sb.auth.getSession();
+  S.user = data.session?.user || null;
+  sb.auth.onAuthStateChange((_e, session) => {
+    const was = !!S.user; S.user = session?.user || null;
+    if (was !== !!S.user) route();
+  });
+  window.addEventListener('hashchange', route);
+  route();
+}
+
+function viewLogin() {
+  $tabs.hidden = true; setTitle('Pink Bird Fleet', false);
+  $view.innerHTML = `
+    <div class="card" style="padding:16px">
+      <p style="margin-top:0">Sign in to track vehicles, trailers and machines.</p>
+      <form id="f">
+        <label for="em">Email</label><input id="em" type="email" autocomplete="username" required>
+        <label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required>
+        <button class="btn" type="submit">Sign in</button>
+      </form>
+      <p id="err" class="small" style="color:var(--red)"></p>
+    </div>`;
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button'); btn.disabled = true;
+    const { error } = await sb.auth.signInWithPassword({ email: em.value.trim().toLowerCase(), password: pw.value });
+    btn.disabled = false;
+    if (error) document.getElementById('err').textContent = 'Could not sign in: ' + error.message;
+  };
+}
+
+// ---------- router ----------
+async function route() {
+  if (!S.user) return viewLogin();
+  $tabs.hidden = false;
+  if (!S.me) {
+    const { data, error } = await sb.from('team_members').select('*').eq('user_id', S.user.id).maybeSingle();
+    if (error || !data) {
+      setTitle('Pink Bird Fleet', false);
+      $view.innerHTML = `<div class="banner red">This login isn't on the Pink Bird team list. Ask Erik to add you.</div><button class="btn secondary" id="so">Sign out</button>`;
+      document.getElementById('so').onclick = () => sb.auth.signOut();
+      return;
+    }
+    S.me = data;
+  }
+  const [, page, a, b] = (location.hash || '#/home').split('/');
+  document.querySelectorAll('nav#tabs a').forEach((el) => el.classList.toggle('active', el.dataset.tab === tabFor(page)));
+  try {
+    if (!S.loadedAt || Date.now() - S.loadedAt > 15000 || ['home', 'units', 'out', 'unit'].includes(page)) {
+      document.getElementById('sync').textContent = 'Updating…';
+      await loadAll();
+    }
+    const views = { home: viewHome, units: viewUnits, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
+      use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, more: viewMore, owner: viewOwner,
+      'owner-unit': viewOwnerUnit, 'owner-add': viewOwnerAdd, password: viewPassword };
+    await (views[page] || viewHome)(a, b);
+    window.scrollTo(0, 0);
+  } catch (err) {
+    console.error(err);
+    document.getElementById('sync').textContent = '';
+    $view.innerHTML = `<div class="banner red">Couldn't load: ${esc(err.message || err)}</div><button class="btn" onclick="location.reload()">Try again</button>`;
+  }
+}
+function tabFor(page) {
+  if (['units', 'unit', 'checkout', 'use', 'service', 'history'].includes(page)) return 'units';
+  if (['out', 'checkin'].includes(page)) return 'out';
+  if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
+  if (page === 'shop') return 'shop';
+  return 'home';
+}
+
+// ---------- Home: what's due ----------
+function viewHome() {
+  setTitle('Due', false);
+  const due = S.status.filter((s) => s.status === 'overdue' || s.status === 'due_soon')
+    .sort((x, y) => RANK[x.status] - RANK[y.status] || (unitById(x.unit_id)?.sort_order ?? 0) - (unitById(y.unit_id)?.sort_order ?? 0));
+  const over = due.filter((s) => s.status === 'overdue'), soon = due.filter((s) => s.status === 'due_soon');
+  const item = (s) => { const u = unitById(s.unit_id); return `
+    <a class="row" href="#/service/${s.unit_id}/${s.service_item_id}">
+      <div class="grow"><div class="t">${esc(u?.name)}: ${esc(s.name)}</div><div class="s">${esc(dueText(s))}${remainingText(s, u) ? ' · ' + esc(remainingText(s, u)) : ''}</div></div>
+      <span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`; };
+  let html = '';
+  if (!due.length && !S.idle.length) html += `<div class="banner green">All caught up. Nothing due.</div>`;
+  if (S.idle.length) html += `<h2>Sitting 30+ days (stale gas)</h2><div class="card">${S.idle.map((i) => `
+    <a class="row" href="#/use/${i.unit_id}"><div class="grow"><div class="t">${esc(i.name)}</div>
+    <div class="s">Not used for ${i.days_idle} days. Run it 20–30 min under load; if fuel is 3+ months old, replace it.</div></div><span class="chev">›</span></a>`).join('')}</div>`;
+  if (over.length) html += `<h2>Overdue (${over.length})</h2><div class="card">${over.map(item).join('')}</div>`;
+  if (soon.length) html += `<h2>Due soon (${soon.length})</h2><div class="card">${soon.map(item).join('')}</div>`;
+  if (S.openTrips.length) html += `<h2>Out right now</h2><div class="card">${S.openTrips.map(tripRow).join('')}</div>`;
+  html += `<p class="small muted center">Tap an item to log it as done.</p>`;
+  $view.innerHTML = html;
+}
+function tripRow(t) {
+  const v = unitById(t.vehicle_id), tr = t.trailer_id ? unitById(t.trailer_id) : null;
+  return `<a class="row" href="#/checkin/${t.id}"><div class="grow"><div class="t">${esc(v?.name)}${tr ? ' + ' + esc(tr.name) : ''}</div>
+    <div class="s">Out since ${fmtDate(t.out_at)} at ${num(t.out_miles)} mi</div></div><span class="pill out">Check in ›</span></a>`;
+}
+
+// ---------- Units ----------
+function viewUnits() {
+  setTitle('Units', false);
+  const groups = [['Vehicles', (u) => u.category === 'vehicle'], ['Trailers', (u) => u.category === 'trailer'], ['Machines', (u) => u.category === 'machine']];
+  $view.innerHTML = groups.map(([label, f]) => {
+    const list = S.units.filter(f); if (!list.length) return '';
+    return `<h2>${label}</h2><div class="card">${list.map((u) => { const w = unitWorst(u); const t = openTripFor(u.id); return `
+      <a class="row" href="#/unit/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(readingText(u))}</div></div>
+      ${t ? '<span class="pill out">Out</span>' : ''}<span class="pill ${w}">${STATUS_LABEL[w]}</span></a>`; }).join('')}</div>`;
+  }).join('');
+}
+
+function viewUnit(id) {
+  const u = unitById(id); if (!u) { location.hash = '#/units'; return; }
+  setTitle(u.name, true);
+  const trip = openTripFor(u.id);
+  const items = S.status.filter((s) => s.unit_id === u.id).sort((x, y) => RANK[x.status] - RANK[y.status] || x.name.localeCompare(y.name));
+  const svc = items.filter((s) => s.kind !== 'check'), chk = items.filter((s) => s.kind === 'check');
+  let actions = '';
+  if (isTruck(u)) actions = trip && trip.vehicle_id === u.id
+    ? `<a class="btn" href="#/checkin/${trip.id}">Check in (back at the shop)</a>`
+    : `<a class="btn" href="#/checkout/${u.id}">Check out (going out)</a>`;
+  else if (isTrailer(u)) actions = trip ? `<div class="banner amber">Out with ${esc(unitById(trip.vehicle_id)?.name)}. Miles are added when the truck checks in.</div>` : `<p class="small muted">Trailers go out with a truck: check out the truck and pick this trailer. Trip miles are added automatically.</p><a class="btn secondary" href="#/use/${u.id}">Run checklist only</a>`;
+  else actions = `<a class="btn" href="#/use/${u.id}">${u.tracks_hours ? 'Prep / log hours' : 'Run checklist'}</a>`;
+  const row = (s) => `<a class="row" href="#/service/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
+    <div class="s">${esc(dueText(s))}${remainingText(s, u) ? ' · ' + esc(remainingText(s, u)) : ''}</div></div><span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`;
+  $view.innerHTML = `
+    <div class="grid2">
+      ${u.tracks_miles ? `<div class="stat"><div class="n">${num(u.current_miles)}</div><div class="l">${isTrailer(u) ? 'trip miles' : 'miles'}</div></div>` : ''}
+      ${u.tracks_hours ? `<div class="stat"><div class="n">${num(u.current_hours)}</div><div class="l">hours</div></div>` : ''}
+    </div>
+    <p class="small muted">${esc([u.year, u.make, u.model].filter(Boolean).join(' '))}${u.fuel ? ' · ' + esc(u.fuel) : ''}${u.reading_updated_at ? ' · reading updated ' + fmtDate(u.reading_updated_at) : ''}</p>
+    ${u.notes ? `<p class="small">${esc(u.notes)}</p>` : ''}
+    ${actions}
+    <div class="btns"><a class="btn secondary" href="#/service/${u.id}">Log service</a><a class="btn secondary" href="#/history/${u.id}">History</a></div>
+    ${svc.length ? `<h2>Service schedule</h2><div class="card">${svc.map(row).join('')}</div>` : ''}
+    ${chk.length ? `<h2>Regular checks</h2><div class="card">${chk.map(row).join('')}</div>` : ''}`;
+}
+// ---------- checklist component ----------
+function checklistFor(u) {
+  return S.checklist.filter((c) => c.checklist_group === u.checklist_group && (!c.only_unit_codes || c.only_unit_codes.includes(u.code)));
+}
+function checklistHTML(u, key) {
+  const items = checklistFor(u);
+  if (!items.length) return '';
+  return `<h2>${esc(u.name)} checklist</h2><div class="card" data-cl="${key}">${items.map((c, i) => `
+    <div class="check" data-i="${i}" data-text="${esc(c.text)}"><div class="txt">${esc(c.text)}<input class="note" placeholder="What's wrong?" hidden></div>
+    <div class="seg"><button type="button" data-v="ok">OK</button><button type="button" data-v="bad">✗</button></div></div>`).join('')}</div>`;
+}
+function wireChecklists() {
+  $view.querySelectorAll('.check .seg button').forEach((b) => b.onclick = () => {
+    const row = b.closest('.check'); row.dataset.v = b.dataset.v;
+    row.querySelectorAll('.seg button').forEach((x) => x.className = x === b ? (b.dataset.v === 'ok' ? 'on-ok' : 'on-bad') : '');
+    row.querySelector('.note').hidden = b.dataset.v !== 'bad';
+  });
+}
+function readChecklist(key) {
+  const card = $view.querySelector(`[data-cl="${key}"]`); if (!card) return { results: [], missing: 0, failed: 0 };
+  const rows = [...card.querySelectorAll('.check')];
+  const results = rows.map((r) => ({ item: r.dataset.text, ok: r.dataset.v === 'ok', answered: !!r.dataset.v, note: r.querySelector('.note').value.trim() || null }));
+  return { results: results.map(({ answered, ...x }) => x), missing: results.filter((r) => !r.answered).length, failed: results.filter((r) => r.answered && !r.ok).length };
+}
+
+// ---------- Check out a truck (with optional trailer) ----------
+function viewCheckout(id) {
+  const u = unitById(id); if (!u) return viewUnits();
+  setTitle('Check out ' + u.name, true);
+  const busy = new Set(S.openTrips.map((t) => t.trailer_id).filter(Boolean));
+  const trailers = S.units.filter((x) => isTrailer(x) && !busy.has(x.id));
+  $view.innerHTML = `<form id="f">
+    <label for="mi">Odometer miles now <span class="muted small">(last: ${num(u.current_miles)})</span></label>
+    <input id="mi" type="number" inputmode="decimal" step="0.1" required>
+    ${u.tracks_hours ? `<label for="hr">Engine hours now <span class="muted small">(last: ${num(u.current_hours)})</span></label><input id="hr" type="number" inputmode="decimal" step="0.1" required>` : ''}
+    <label for="tr">Pulling a trailer?</label>
+    <select id="tr"><option value="">No trailer</option>${trailers.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
+    ${checklistHTML(u, 'v')}<div id="trcl"></div>
+    <label for="nt">Notes (optional)</label><textarea id="nt"></textarea>
+    <button class="btn" type="submit">Check out</button></form>`;
+  const sel = document.getElementById('tr');
+  sel.onchange = () => { const t = unitById(sel.value); document.getElementById('trcl').innerHTML = t ? checklistHTML(t, 't') : ''; wireChecklists(); };
+  wireChecklists();
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const miles = Number(document.getElementById('mi').value);
+    const hrsEl = document.getElementById('hr'); const hours = hrsEl ? Number(hrsEl.value) : null;
+    if (u.current_miles != null && miles < Number(u.current_miles) && !confirmLower('miles', miles, u.current_miles)) return;
+    if (hrsEl && u.current_hours != null && hours < Number(u.current_hours) && !confirmLower('hours', hours, u.current_hours)) return;
+    const cv = readChecklist('v'), ct = readChecklist('t');
+    if (cv.missing + ct.missing) { toast(`Answer all checklist items (${cv.missing + ct.missing} left)`); return; }
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+    const trailerId = sel.value || null;
+    const { data: trip, error } = await sb.from('trips').insert({ vehicle_id: u.id, trailer_id: trailerId, out_miles: miles, out_hours: hours,
+      note: document.getElementById('nt').value.trim() || null }).select().single();
+    if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    const runs = [{ unit_id: u.id, trip_id: trip.id, results: cv.results, failed_count: cv.failed }];
+    if (trailerId) runs.push({ unit_id: trailerId, trip_id: trip.id, results: ct.results, failed_count: ct.failed });
+    const r2 = await sb.from('checklist_runs').insert(runs.filter((r) => r.results.length));
+    if (r2.error) toast('Checked out, but checklist not saved: ' + r2.error.message);
+    else toast(cv.failed + ct.failed ? `Checked out. ${cv.failed + ct.failed} problem(s) noted.` : 'Checked out');
+    location.hash = '#/home';
+  };
+}
+function confirmLower(what, v, last) { return window.confirm(`That's lower than the last reading (${num(last)} ${what}). Save anyway?`); }
+
+// ---------- Check in ----------
+function viewCheckin(tripId) {
+  const t = S.openTrips.find((x) => x.id === tripId); if (!t) { location.hash = '#/out'; return; }
+  const u = unitById(t.vehicle_id), tr = t.trailer_id ? unitById(t.trailer_id) : null;
+  setTitle('Check in ' + (u?.name || ''), true);
+  $view.innerHTML = `<form id="f">
+    <p class="muted">Went out ${fmtDate(t.out_at)} at <b>${num(t.out_miles)} mi</b>${tr ? ` pulling <b>${esc(tr.name)}</b>` : ''}.</p>
+    <label for="mi">Odometer miles now</label><input id="mi" type="number" inputmode="decimal" step="0.1" required min="${t.out_miles}">
+    ${u?.tracks_hours ? `<label for="hr">Engine hours now</label><input id="hr" type="number" inputmode="decimal" step="0.1" required>` : ''}
+    <p id="trip" class="small muted"></p>
+    <label for="nt">Any problems on the trip? (optional)</label><textarea id="nt"></textarea>
+    <button class="btn" type="submit">Check in</button></form>`;
+  const mi = document.getElementById('mi');
+  mi.oninput = () => { const d = Number(mi.value) - Number(t.out_miles); document.getElementById('trip').textContent = mi.value && d >= 0 ? `Trip: ${num(d)} mi${tr ? ' (added to ' + tr.name + ')' : ''}` : ''; };
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const miles = Number(mi.value);
+    if (miles < Number(t.out_miles)) return toast('Miles must be at least ' + num(t.out_miles));
+    const hrsEl = document.getElementById('hr');
+    const btn = e.target.querySelector('button'); btn.disabled = true;
+    const note = document.getElementById('nt').value.trim();
+    const { error } = await sb.from('trips').update({ in_at: new Date().toISOString(), in_miles: miles, in_hours: hrsEl ? Number(hrsEl.value) : null,
+      in_by: S.user.id, note: [t.note, note].filter(Boolean).join(' | ') || null }).eq('id', t.id);
+    if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    toast('Checked in'); location.hash = '#/home';
+  };
+}
+
+// ---------- Out tab ----------
+function viewOut() {
+  setTitle('Out', false);
+  const trucks = S.units.filter((u) => isTruck(u) && !openTripFor(u.id));
+  $view.innerHTML = `${S.openTrips.length ? `<h2>Out now — tap to check in</h2><div class="card">${S.openTrips.map(tripRow).join('')}</div>` : '<div class="banner green">Nothing is checked out.</div>'}
+    <h2>Check out a vehicle</h2><div class="card">${trucks.map((u) => `<a class="row" href="#/checkout/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(readingText(u))}</div></div><span class="chev">›</span></a>`).join('')}</div>`;
+}
+
+// ---------- Machines / cart / trailer: checklist + reading ----------
+function viewUse(id) {
+  const u = unitById(id); if (!u) return viewUnits();
+  setTitle(u.name, true);
+  $view.innerHTML = `<form id="f">
+    ${u.tracks_hours ? `<label for="hr">Hour meter now <span class="muted small">(last: ${num(u.current_hours)})</span></label><input id="hr" type="number" inputmode="decimal" step="0.1">
+      <p class="small muted">Enter the hour meter whenever it's used. Leave blank if you're only running the checklist.</p>` : ''}
+    ${checklistHTML(u, 'u')}
+    <label for="nt">Notes (optional)</label><textarea id="nt"></textarea>
+    <button class="btn" type="submit">Save</button></form>`;
+  wireChecklists();
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const hrsEl = document.getElementById('hr'); const hv = hrsEl && hrsEl.value !== '' ? Number(hrsEl.value) : null;
+    if (hv != null && u.current_hours != null && hv < Number(u.current_hours) && !confirmLower('hours', hv, u.current_hours)) return;
+    const c = readChecklist('u');
+    if (c.missing) return toast(`Answer all checklist items (${c.missing} left)`);
+    const btn = e.target.querySelector('button'); btn.disabled = true;
+    const note = document.getElementById('nt').value.trim() || null;
+    if (hv != null) { const r = await sb.from('readings').insert({ unit_id: u.id, hours: hv, note }); if (r.error) { btn.disabled = false; return toast('Error: ' + r.error.message); } }
+    if (c.results.length) { const r = await sb.from('checklist_runs').insert({ unit_id: u.id, results: c.results, failed_count: c.failed, note }); if (r.error) { btn.disabled = false; return toast('Error: ' + r.error.message); } }
+    toast(c.failed ? `Saved. ${c.failed} problem(s) noted.` : 'Saved'); location.hash = '#/unit/' + u.id;
+  };
+}
+
+// ---------- Log a service ----------
+async function viewLogService(unitId, itemId) {
+  const u = unitById(unitId); if (!u) return viewUnits();
+  setTitle('Log service', true);
+  const { data: items } = await sb.from('service_items').select('id,name,kind').eq('unit_id', u.id).eq('active', true).order('kind').order('sort_order');
+  $view.innerHTML = `<form id="f"><p class="muted" style="margin-top:0"><b>${esc(u.name)}</b></p>
+    <label for="it">What was done?</label>
+    <select id="it"><option value="">Other (describe below)</option>${(items || []).map((i) => `<option value="${i.id}" ${i.id === itemId ? 'selected' : ''}>${esc(i.name)}${i.kind === 'check' ? ' (check)' : ''}</option>`).join('')}</select>
+    <label for="dt">Date done</label><input id="dt" type="date" value="${todayISO()}" required>
+    ${u.tracks_miles ? `<label for="mi">${isTrailer(u) ? 'Trip miles' : 'Miles'} when done</label><input id="mi" type="number" inputmode="decimal" step="0.1" value="${u.current_miles ?? ''}">` : ''}
+    ${u.tracks_hours ? `<label for="hr">Hours when done</label><input id="hr" type="number" inputmode="decimal" step="0.1" value="${u.current_hours ?? ''}">` : ''}
+    <label for="ds">Notes / parts used</label><textarea id="ds"></textarea>
+    <label for="co">Cost (optional)</label><input id="co" type="number" inputmode="decimal" step="0.01">
+    <button class="btn" type="submit">Mark done</button></form>`;
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const it = document.getElementById('it').value || null, ds = document.getElementById('ds').value.trim();
+    if (!it && !ds) return toast('Pick an item or describe what was done');
+    const val = (id) => { const el = document.getElementById(id); return el && el.value !== '' ? Number(el.value) : null; };
+    const btn = e.target.querySelector('button'); btn.disabled = true;
+    const { error } = await sb.from('service_logs').insert({ unit_id: u.id, service_item_id: it, performed_on: document.getElementById('dt').value,
+      miles: val('mi'), hours: val('hr'), description: ds || null, cost: val('co') });
+    if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    // A higher reading than what's on file also updates the unit's current reading
+    const m = val('mi'), h = val('hr');
+    if ((m != null && (u.current_miles == null || m > Number(u.current_miles))) || (h != null && (u.current_hours == null || h > Number(u.current_hours))))
+      await sb.from('readings').insert({ unit_id: u.id, miles: m != null && (u.current_miles == null || m > Number(u.current_miles)) ? m : null,
+        hours: h != null && (u.current_hours == null || h > Number(u.current_hours)) ? h : null, note: 'Reading at service' });
+    toast('Logged'); history.back();
+  };
+}
+
+// ---------- History ----------
+async function viewHistory(unitId) {
+  const u = unitById(unitId); if (!u) return viewUnits();
+  setTitle(u.name + ' history', true);
+  const [logs, runs, reads] = await Promise.all([
+    sb.from('service_logs').select('*, service_items(name)').eq('unit_id', u.id).order('performed_on', { ascending: false }).limit(50),
+    sb.from('checklist_runs').select('*').eq('unit_id', u.id).order('run_at', { ascending: false }).limit(20),
+    sb.from('readings').select('*').eq('unit_id', u.id).order('recorded_at', { ascending: false }).limit(20)]);
+  const ev = [
+    ...(logs.data || []).map((l) => ({ at: l.performed_on, t: '🔧 ' + (l.service_items?.name || 'Service'), s: [l.description, l.miles != null && num(l.miles) + ' mi', l.hours != null && num(l.hours) + ' h', l.cost != null && '$' + l.cost].filter(Boolean).join(' · ') })),
+    ...(runs.data || []).map((r) => ({ at: r.run_at, t: r.failed_count ? `⚠️ Checklist: ${r.failed_count} problem(s)` : '✅ Checklist OK', s: (r.results || []).filter((x) => !x.ok).map((x) => x.item + (x.note ? ': ' + x.note : '')).join('; ') })),
+    ...(reads.data || []).map((r) => ({ at: r.recorded_at, t: '📍 Reading', s: [r.miles != null && num(r.miles) + ' mi', r.hours != null && num(r.hours) + ' h', r.note].filter(Boolean).join(' · ') }))
+  ].sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  $view.innerHTML = ev.length ? `<div class="card">${ev.map((e) => `<div class="row"><div class="grow"><div class="t">${esc(e.t)}</div><div class="s">${fmtDate(e.at)}${e.s ? ' · ' + esc(e.s) : ''}</div></div></div>`).join('')}</div>` : '<p class="muted">Nothing logged yet.</p>';
+}
+
+// ---------- Shop (built in its own project) ----------
+function viewShop() {
+  setTitle('Shop', false);
+  $view.innerHTML = `<div class="banner amber">Shop items (CO2 tanks and more) are coming soon.</div>`;
+}
+
+// ---------- More / settings ----------
+function viewMore() {
+  setTitle('More', false);
+  const pushOk = 'serviceWorker' in navigator && 'PushManager' in window && cfg.VAPID_PUBLIC_KEY;
+  $view.innerHTML = `
+    <div class="card"><div class="row"><div class="grow"><div class="t">${esc(S.me.name)}</div><div class="s">${esc(S.user.email)} · ${esc(S.me.role)}</div></div></div></div>
+    <h2>Reminders</h2><div class="card" style="padding:14px">
+      <p style="margin-top:0" class="small">Get a phone notification when something is overdue or due soon.</p>
+      ${pushOk ? `<button class="btn" id="push">Turn on phone reminders</button>` : `<p class="small muted">Phone reminders aren't switched on yet.</p>`}
+      <p class="small muted" id="pushmsg">On iPhone, add the app to your Home Screen first.</p></div>
+    ${S.me.role === 'owner' ? `<h2>Owner</h2><div class="card"><a class="row" href="#/owner"><div class="grow"><div class="t">Edit units, schedules and checklists</div></div><span class="chev">›</span></a></div>` : ''}
+    <h2>Account</h2><div class="card"><a class="row" href="#/password"><div class="grow"><div class="t">Change password</div></div><span class="chev">›</span></a>
+      <button class="row" style="width:100%;border:0;background:none;font:inherit;text-align:left" id="so"><div class="grow"><div class="t" style="color:var(--red)">Sign out</div></div></button></div>
+    <p class="small muted center">Pink Bird Fleet · v${APP_VERSION}</p>`;
+  document.getElementById('so').onclick = async () => { await sb.auth.signOut(); S.me = null; };
+  const pb = document.getElementById('push'); if (pb) pb.onclick = enablePush;
+}
+async function enablePush() {
+  const msg = document.getElementById('pushmsg');
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { msg.textContent = 'Notifications are blocked. Allow them in your phone settings for this app.'; return; }
+    const reg = await navigator.serviceWorker.ready;
+    const key = Uint8Array.from(atob(cfg.VAPID_PUBLIC_KEY.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - cfg.VAPID_PUBLIC_KEY.length % 4) % 4)), (c) => c.charCodeAt(0));
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    const j = sub.toJSON();
+    const { error } = await sb.from('push_subscriptions').upsert({ user_id: S.user.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }, { onConflict: 'endpoint' });
+    if (error) throw error;
+    msg.textContent = 'Phone reminders are on for this phone.';
+  } catch (err) { msg.textContent = 'Could not turn on reminders: ' + (err.message || err); }
+}
+function viewPassword() {
+  setTitle('Change password', true);
+  $view.innerHTML = `<form id="f"><label for="p1">New password</label><input id="p1" type="password" autocomplete="new-password" minlength="8" required>
+    <label for="p2">Type it again</label><input id="p2" type="password" autocomplete="new-password" minlength="8" required>
+    <button class="btn" type="submit">Save password</button></form>`;
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    if (p1.value !== p2.value) return toast("Passwords don't match");
+    const { error } = await sb.auth.updateUser({ password: p1.value });
+    if (error) return toast('Error: ' + error.message);
+    toast('Password changed'); location.hash = '#/more';
+  };
+}
+
+// ---------- Owner screens ----------
+function ownerOnly() { if (S.me.role !== 'owner') { $view.innerHTML = '<p class="muted">Owner only.</p>'; return false; } return true; }
+function viewOwner() {
+  setTitle('Owner', true); if (!ownerOnly()) return;
+  $view.innerHTML = `<a class="btn" href="#/owner-add">Add a unit</a>
+    <h2>Edit a unit's schedule</h2><div class="card">${S.units.map((u) => `<a class="row" href="#/owner-unit/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(u.code)}</div></div><span class="chev">›</span></a>`).join('')}</div>`;
+}
+async function viewOwnerUnit(id) {
+  const u = unitById(id); if (!u) return viewOwner();
+  setTitle('Edit ' + u.name, true); if (!ownerOnly()) return;
+  const { data: items, error } = await sb.from('service_items').select('*').eq('unit_id', u.id).eq('active', true).order('kind').order('sort_order');
+  if (error) throw error;
+  const cell = (i, f, w) => `<input data-id="${i.id}" data-f="${f}" type="number" inputmode="decimal" value="${i[f] ?? ''}" style="width:${w}px">`;
+  $view.innerHTML = `
+    <label for="nm">Name</label><input id="nm" value="${esc(u.name)}">
+    <label for="nt">Notes</label><textarea id="nt">${esc(u.notes || '')}</textarea>
+    <h2>Schedule (blank = not used)</h2>
+    <div class="card" style="padding:8px;overflow-x:auto"><table class="edit"><tr><th>Item</th><th>Miles</th><th>Hours</th><th>Days</th><th></th></tr>
+    ${(items || []).map((i) => `<tr><td><input data-id="${i.id}" data-f="name" value="${esc(i.name)}"></td><td>${cell(i, 'interval_miles', 70)}</td><td>${cell(i, 'interval_hours', 60)}</td><td>${cell(i, 'interval_days', 55)}</td>
+      <td><button type="button" class="seg" data-del="${i.id}" style="padding:6px 8px;background:#fff;color:var(--red)">✕</button></td></tr>`).join('')}</table></div>
+    <h2>Add an item</h2><div class="card" style="padding:10px"><input id="nn" placeholder="e.g. Rotate tires">
+      <div class="grid2" style="grid-template-columns:1fr 1fr 1fr;margin-top:8px"><input id="nmi" type="number" placeholder="Miles"><input id="nhr" type="number" placeholder="Hours"><input id="nd" type="number" placeholder="Days"></div>
+      <select id="nk" style="margin-top:8px"><option value="service">Service</option><option value="check">Regular check</option></select></div>
+    <button class="btn" id="save">Save changes</button>
+    <button class="btn danger" id="retire">Remove this unit from the app</button>`;
+  $view.querySelectorAll('[data-del]').forEach((b) => b.onclick = () => { b.closest('tr').dataset.removed = '1'; b.closest('tr').style.opacity = .35; });
+  document.getElementById('save').onclick = async () => {
+    const btn = document.getElementById('save'); btn.disabled = true;
+    const changes = {};
+    $view.querySelectorAll('input[data-id]').forEach((el) => { const v = el.dataset.f === 'name' ? el.value.trim() : (el.value === '' ? null : Number(el.value)); (changes[el.dataset.id] ||= {})[el.dataset.f] = v; });
+    $view.querySelectorAll('tr[data-removed]').forEach((tr) => { const id = tr.querySelector('[data-del]').dataset.del; (changes[id] ||= {}).active = false; });
+    const ops = Object.entries(changes).map(([id, c]) => sb.from('service_items').update(c).eq('id', id));
+    ops.push(sb.from('units').update({ name: document.getElementById('nm').value.trim() || u.name, notes: document.getElementById('nt').value.trim() || null }).eq('id', u.id));
+    const nn = document.getElementById('nn').value.trim();
+    if (nn) {
+      const n = (id) => document.getElementById(id).value === '' ? null : Number(document.getElementById(id).value);
+      ops.push(sb.from('service_items').insert({ unit_id: u.id, name: nn, kind: document.getElementById('nk').value, interval_miles: n('nmi'), interval_hours: n('nhr'), interval_days: n('nd'),
+        baseline_on: todayISO(), baseline_miles: u.current_miles, baseline_hours: u.current_hours }));
+    }
+    const res = await Promise.all(ops); const bad = res.find((r) => r.error);
+    btn.disabled = false;
+    if (bad) return toast('Error: ' + bad.error.message);
+    toast('Saved'); S.loadedAt = 0; route();
+  };
+  document.getElementById('retire').onclick = async () => {
+    if (!window.confirm(`Remove ${u.name} from the app? Its history is kept and it can be brought back.`)) return;
+    const { error } = await sb.from('units').update({ active: false }).eq('id', u.id);
+    if (error) return toast('Error: ' + error.message);
+    toast('Removed'); location.hash = '#/owner';
+  };
+}
+function viewOwnerAdd() {
+  setTitle('Add a unit', true); if (!ownerOnly()) return;
+  $view.innerHTML = `<form id="f">
+    <label for="nm">Name</label><input id="nm" required placeholder="e.g. GEN 6 – Firman 9400W">
+    <label for="cg">Type</label><select id="cg">
+      <option value="truck">Truck / van (miles)</option><option value="trailer">Trailer (trip miles)</option>
+      <option value="generator">Generator (hours)</option><option value="lift">Lift (hours)</option><option value="cart">Golf cart (by date)</option></select>
+    <label for="cd">Short code / label</label><input id="cd" required placeholder="e.g. GEN-6">
+    <div class="grid2"><div><label for="yr">Year</label><input id="yr" type="number"></div><div><label for="fu">Fuel</label><select id="fu"><option value="">—</option><option value="gas">Gas</option><option value="diesel">Diesel</option></select></div></div>
+    <label for="mk">Make / model</label><input id="mk">
+    <label for="rd">Current miles or hours</label><input id="rd" type="number" inputmode="decimal" step="0.1">
+    <button class="btn" type="submit">Add unit</button></form>
+    <p class="small muted">After adding, open it under Owner to add its schedule.</p>`;
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const g = document.getElementById('cg').value;
+    const category = g === 'trailer' ? 'trailer' : (g === 'truck' || g === 'cart') ? 'vehicle' : 'machine';
+    const tracks_miles = g === 'truck' || g === 'trailer', tracks_hours = g === 'generator' || g === 'lift';
+    const yr = document.getElementById('yr').value, rd = document.getElementById('rd').value;
+    const { data, error } = await sb.from('units').insert({ code: document.getElementById('cd').value.trim().toUpperCase(), name: document.getElementById('nm').value.trim(),
+      category, checklist_group: g, year: yr ? Number(yr) : null, model: document.getElementById('mk').value.trim() || null,
+      fuel: document.getElementById('fu').value || null, tracks_miles, tracks_hours, sort_order: 900 }).select().single();
+    if (error) return toast('Error: ' + error.message);
+    if (rd !== '' && (tracks_miles || tracks_hours)) await sb.from('readings').insert({ unit_id: data.id, miles: tracks_miles ? Number(rd) : null, hours: tracks_hours ? Number(rd) : null, note: 'Starting reading' });
+    else if (g === 'trailer') await sb.from('readings').insert({ unit_id: data.id, miles: 0, note: 'Trip-mile counter started at 0' });
+    toast('Added'); S.loadedAt = 0; location.hash = '#/owner-unit/' + data.id;
+  };
+}
+
+// ---------- start ----------
+const APP_VERSION = '1.0.0';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+boot();
