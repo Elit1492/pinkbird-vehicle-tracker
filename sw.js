@@ -1,6 +1,6 @@
 // Service worker: makes the app installable, keeps working on weak signal, and shows reminders.
-const CACHE = 'pbfleet-v3';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'vendor/supabase.js', 'manifest.webmanifest',
+const CACHE = 'pbfleet-v4';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'shop.js', 'config.js', 'vendor/supabase.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });

@@ -131,7 +131,8 @@ async function route() {
       await loadAll();
     }
     const views = { home: viewHome, units: viewUnits, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
-      use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, more: viewMore, owner: viewOwner,
+      use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, 'shop-move': viewShopMove, 'shop-run': viewShopRun,
+      'shop-hazer': viewShopHazer, 'shop-supply': viewShopSupply, 'shop-history': viewShopHistory, more: viewMore, owner: viewOwner,
       'owner-unit': viewOwnerUnit, 'owner-add': viewOwnerAdd, password: viewPassword };
     await (views[page] || viewHome)(a, b);
     window.scrollTo(0, 0);
@@ -145,13 +146,14 @@ function tabFor(page) {
   if (['units', 'unit', 'checkout', 'use', 'service', 'history'].includes(page)) return 'units';
   if (['out', 'checkin'].includes(page)) return 'out';
   if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
-  if (page === 'shop') return 'shop';
+  if (page && page.startsWith('shop')) return 'shop';
   return 'home';
 }
 
 // ---------- Home: what's due ----------
-function viewHome() {
+async function viewHome() {
   setTitle('Due', false);
+  try { await loadShop(); } catch (err) { console.error(err); S.shop = null; }
   const due = S.status.filter((s) => s.status === 'overdue' || s.status === 'due_soon')
     .sort((x, y) => RANK[x.status] - RANK[y.status] || (unitById(x.unit_id)?.sort_order ?? 0) - (unitById(y.unit_id)?.sort_order ?? 0));
   const over = due.filter((s) => s.status === 'overdue'), soon = due.filter((s) => s.status === 'due_soon');
@@ -159,7 +161,7 @@ function viewHome() {
     <a class="row" href="#/service/${s.unit_id}/${s.service_item_id}">
       <div class="grow"><div class="t">${esc(u?.name)}: ${esc(s.name)}</div><div class="s">${esc(dueText(s))}${remainingText(s, u) ? ' · ' + esc(remainingText(s, u)) : ''}</div></div>
       <span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`; };
-  let html = '';
+  let html = shopHomeHTML();
   if (!due.length && !S.idle.length) html += `<div class="banner green">All caught up. Nothing due.</div>`;
   if (S.idle.length) html += `<h2>Sitting 30+ days (stale gas)</h2><div class="card">${S.idle.map((i) => `
     <a class="row" href="#/use/${i.unit_id}"><div class="grow"><div class="t">${esc(i.name)}</div>
@@ -389,11 +391,7 @@ async function viewHistory(unitId) {
   $view.innerHTML = ev.length ? `<div class="card">${ev.map((e) => `<div class="row"><div class="grow"><div class="t">${esc(e.t)}</div><div class="s">${fmtDate(e.at)}${e.s ? ' · ' + esc(e.s) : ''}</div></div></div>`).join('')}</div>` : '<p class="muted">Nothing logged yet.</p>';
 }
 
-// ---------- Shop (built in its own project) ----------
-function viewShop() {
-  setTitle('Shop', false);
-  $view.innerHTML = `<div class="banner amber">Shop items (CO2 tanks and more) are coming soon.</div>`;
-}
+// ---------- Shop: see shop.js ----------
 
 // ---------- More / settings ----------
 function viewMore() {
@@ -521,6 +519,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
