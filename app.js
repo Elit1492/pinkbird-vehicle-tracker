@@ -38,13 +38,13 @@ function dueText(s) {
   if (s.due_miles != null) bits.push(num(s.due_miles) + ' mi');
   if (s.due_hours != null) bits.push(num(s.due_hours) + ' h');
   if (s.due_on) bits.push(fmtDate(s.due_on));
-  return bits.length ? 'Due at ' + bits.join(' or ') : 'Last done unknown';
+  return bits.length ? 'Due ' + bits.join(' or ') : 'Last done unknown';
 }
 function remainingText(s, u) {
   const bits = [];
   if (s.due_miles != null && u && u.current_miles != null) bits.push(num(s.due_miles - u.current_miles) + ' mi left');
   if (s.due_hours != null && u && u.current_hours != null) bits.push(num(s.due_hours - u.current_hours) + ' h left');
-  if (s.due_on) { const days = Math.round((new Date(s.due_on + 'T12:00:00') - new Date()) / 86400000); bits.push(days >= 0 ? days + ' days left' : -days + ' days late'); }
+  if (s.due_on) { const days = Math.round((new Date(s.due_on + 'T12:00:00') - new Date()) / 86400000); const pl = (n) => n + (n === 1 ? ' day' : ' days'); bits.push(days >= 0 ? pl(days) + ' left' : pl(-days) + ' late'); }
   return bits.join(' · ');
 }
 function readingText(u) {
