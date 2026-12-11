@@ -309,8 +309,16 @@ function viewCheckin(tripId) {
     <label for="mi">Odometer miles now</label><input id="mi" type="number" inputmode="decimal" step="0.1" required min="${t.out_miles}">
     ${u?.tracks_hours ? `<label for="hr">Engine hours now</label><input id="hr" type="number" inputmode="decimal" step="0.1" required>` : ''}
     <p id="trip" class="small muted"></p>
-    <label for="nt">Any problems on the trip? (optional)</label><textarea id="nt"></textarea>
+    <label>Any problems on the trip?</label>
+    <div class="seg" id="prob" style="width:100%"><button type="button" data-v="no" style="flex:1">No problems</button><button type="button" data-v="yes" style="flex:1">Yes, problems</button></div>
+    <textarea id="nt" placeholder="What happened?" hidden style="margin-top:10px"></textarea>
     <button class="btn" type="submit">Check in</button></form>`;
+  const prob = document.getElementById('prob');
+  prob.querySelectorAll('button').forEach((b) => b.onclick = () => {
+    prob.dataset.v = b.dataset.v;
+    prob.querySelectorAll('button').forEach((x) => x.className = x === b ? (b.dataset.v === 'no' ? 'on-ok' : 'on-bad') : '');
+    document.getElementById('nt').hidden = b.dataset.v !== 'yes';
+  });
   const mi = document.getElementById('mi');
   mi.oninput = () => { const d = Number(mi.value) - Number(t.out_miles); document.getElementById('trip').textContent = mi.value && d >= 0 ? `Trip: ${num(d)} mi${tr ? ' (added to ' + tr.name + ')' : ''}` : ''; };
   document.getElementById('f').onsubmit = async (e) => {
@@ -318,11 +326,17 @@ function viewCheckin(tripId) {
     const miles = Number(mi.value);
     if (miles < Number(t.out_miles)) return toast('Miles must be at least ' + num(t.out_miles));
     const hrsEl = document.getElementById('hr');
-    const btn = e.target.querySelector('button'); btn.disabled = true;
-    const note = document.getElementById('nt').value.trim();
+    if (!prob.dataset.v) return toast('Answer: any problems on the trip?');
+    const note = prob.dataset.v === 'yes' ? document.getElementById('nt').value.trim() : '';
+    if (prob.dataset.v === 'yes' && !note) return toast('Describe the problem');
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
     const { error } = await sb.from('trips').update({ in_at: new Date().toISOString(), in_miles: miles, in_hours: hrsEl ? Number(hrsEl.value) : null,
-      in_by: S.user.id, note: [t.note, note].filter(Boolean).join(' | ') || null }).eq('id', t.id);
+      in_by: S.user.id, note: [t.note, prob.dataset.v === 'yes' ? 'TRIP PROBLEM: ' + note : 'Trip: no problems'].filter(Boolean).join(' | ') }).eq('id', t.id);
     if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    if (prob.dataset.v === 'yes') {  // shows in the unit's history as a problem
+      const res = [{ item: 'Problem on trip', ok: false, note }];
+      await sb.from('checklist_runs').insert([t.vehicle_id, t.trailer_id].filter(Boolean).map((id) => ({ unit_id: id, trip_id: t.id, results: res, failed_count: 1 })));
+    }
     toast('Checked in'); location.hash = '#/home';
   };
 }
@@ -539,6 +553,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
