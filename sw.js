@@ -1,5 +1,5 @@
 // Service worker: makes the app installable, keeps working on weak signal, and shows reminders.
-const CACHE = 'pbfleet-v4';
+const CACHE = 'pbfleet-v5';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'shop.js', 'config.js', 'vendor/supabase.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

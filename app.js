@@ -200,7 +200,7 @@ function viewUnit(id) {
   if (isTruck(u)) actions = trip && trip.vehicle_id === u.id
     ? `<a class="btn" href="#/checkin/${trip.id}">Check in (back at the shop)</a>`
     : `<a class="btn" href="#/checkout/${u.id}">Check out (going out)</a>`;
-  else if (isTrailer(u)) actions = trip ? `<div class="banner amber">Out with ${esc(unitById(trip.vehicle_id)?.name)}. Miles are added when the truck checks in.</div>` : `<p class="small muted">Trailers go out with a truck: check out the truck and pick this trailer. Trip miles are added automatically.</p><a class="btn secondary" href="#/use/${u.id}">Run checklist only</a>`;
+  else if (isTrailer(u)) actions = trip ? `<div class="banner amber">Out with ${esc(unitById(trip.vehicle_id)?.name)}. Miles are added when the truck checks in.</div>` : `<a class="btn" href="#/checkout/${u.id}">Check out (going out)</a><p class="small muted">You'll pick the truck pulling it. Trip miles are added when the truck checks in.</p>`;
   else actions = `<a class="btn" href="#/use/${u.id}">${u.tracks_hours ? 'Prep / log hours' : 'Run checklist'}</a>`;
   const row = (s) => `<a class="row" href="#/service/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
     <div class="s">${esc(dueText(s))}${remainingText(s, u) ? ' · ' + esc(remainingText(s, u)) : ''}</div></div><span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`;
@@ -243,24 +243,41 @@ function readChecklist(key) {
 
 // ---------- Check out a truck (with optional trailer) ----------
 function viewCheckout(id) {
-  const u = unitById(id); if (!u) return viewUnits();
-  setTitle('Check out ' + u.name, true);
-  const busy = new Set(S.openTrips.map((t) => t.trailer_id).filter(Boolean));
-  const trailers = S.units.filter((x) => isTrailer(x) && !busy.has(x.id));
+  const picked = unitById(id); if (!picked) return viewUnits();
+  // Started from a trailer: pick which truck is pulling it. Started from a truck: optionally pick a trailer.
+  const fromTrailer = isTrailer(picked);
+  const busyT = new Set(S.openTrips.map((t) => t.trailer_id).filter(Boolean));
+  const busyV = new Set(S.openTrips.map((t) => t.vehicle_id));
+  const trailers = S.units.filter((x) => isTrailer(x) && !busyT.has(x.id));
+  const trucks = S.units.filter((x) => isTruck(x) && !busyV.has(x.id));
+  setTitle('Check out ' + picked.name, true);
+  if (fromTrailer && busyT.has(picked.id)) { $view.innerHTML = '<div class="banner amber">This trailer is already out. Check in its truck first.</div>'; return; }
+  if (fromTrailer && !trucks.length) { $view.innerHTML = '<div class="banner amber">Every truck is already checked out.</div>'; return; }
   $view.innerHTML = `<form id="f">
-    <label for="mi">Odometer miles now <span class="muted small">(last: ${num(u.current_miles)})</span></label>
-    <input id="mi" type="number" inputmode="decimal" step="0.1" required>
-    ${u.tracks_hours ? `<label for="hr">Engine hours now <span class="muted small">(last: ${num(u.current_hours)})</span></label><input id="hr" type="number" inputmode="decimal" step="0.1" required>` : ''}
-    <label for="tr">Pulling a trailer?</label>
-    <select id="tr"><option value="">No trailer</option>${trailers.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
-    ${checklistHTML(u, 'v')}<div id="trcl"></div>
+    ${fromTrailer ? `<label for="vh">Which truck is pulling it?</label>
+      <select id="vh" required><option value="">Pick a truck…</option>${trucks.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>` : ''}
+    <div id="readings"></div>
+    ${fromTrailer ? '' : `<label for="tr">Pulling a trailer?</label>
+      <select id="tr"><option value="">No trailer</option>${trailers.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>`}
+    <div id="vcl"></div><div id="trcl"></div>
     <label for="nt">Notes (optional)</label><textarea id="nt"></textarea>
     <button class="btn" type="submit">Check out</button></form>`;
-  const sel = document.getElementById('tr');
-  sel.onchange = () => { const t = unitById(sel.value); document.getElementById('trcl').innerHTML = t ? checklistHTML(t, 't') : ''; wireChecklists(); };
-  wireChecklists();
+  const vehicle = () => fromTrailer ? unitById(document.getElementById('vh').value) : picked;
+  const trailer = () => fromTrailer ? picked : unitById(document.getElementById('tr').value);
+  const drawVehicle = () => {
+    const u = vehicle();
+    document.getElementById('readings').innerHTML = u ? `
+      <label for="mi">${esc(u.name)} odometer miles now <span class="muted small">(last: ${num(u.current_miles)})</span></label>
+      <input id="mi" type="number" inputmode="decimal" step="0.1" required>
+      ${u.tracks_hours ? `<label for="hr">Engine hours now <span class="muted small">(last: ${num(u.current_hours)})</span></label><input id="hr" type="number" inputmode="decimal" step="0.1" required>` : ''}` : '';
+    document.getElementById('vcl').innerHTML = u ? checklistHTML(u, 'v') : ''; wireChecklists();
+  };
+  const drawTrailer = () => { const t = trailer(); document.getElementById('trcl').innerHTML = t ? checklistHTML(t, 't') : ''; wireChecklists(); };
+  if (fromTrailer) document.getElementById('vh').onchange = drawVehicle; else document.getElementById('tr').onchange = drawTrailer;
+  drawVehicle(); drawTrailer();
   document.getElementById('f').onsubmit = async (e) => {
     e.preventDefault();
+    const u = vehicle(); if (!u) return toast('Pick the truck that is pulling it');
     const miles = Number(document.getElementById('mi').value);
     const hrsEl = document.getElementById('hr'); const hours = hrsEl ? Number(hrsEl.value) : null;
     if (u.current_miles != null && miles < Number(u.current_miles) && !confirmLower('miles', miles, u.current_miles)) return;
@@ -268,7 +285,7 @@ function viewCheckout(id) {
     const cv = readChecklist('v'), ct = readChecklist('t');
     if (cv.missing + ct.missing) { toast(`Answer all checklist items (${cv.missing + ct.missing} left)`); return; }
     const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
-    const trailerId = sel.value || null;
+    const trailerId = trailer()?.id || null;
     const { data: trip, error } = await sb.from('trips').insert({ vehicle_id: u.id, trailer_id: trailerId, out_miles: miles, out_hours: hours,
       note: document.getElementById('nt').value.trim() || null }).select().single();
     if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
@@ -314,8 +331,11 @@ function viewCheckin(tripId) {
 function viewOut() {
   setTitle('Out', false);
   const trucks = S.units.filter((u) => isTruck(u) && !openTripFor(u.id));
+  const trailers = S.units.filter((u) => isTrailer(u) && !openTripFor(u.id));
+  const list = (arr) => arr.map((u) => `<a class="row" href="#/checkout/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(readingText(u))}</div></div><span class="chev">›</span></a>`).join('');
   $view.innerHTML = `${S.openTrips.length ? `<h2>Out now — tap to check in</h2><div class="card">${S.openTrips.map(tripRow).join('')}</div>` : '<div class="banner green">Nothing is checked out.</div>'}
-    <h2>Check out a vehicle</h2><div class="card">${trucks.map((u) => `<a class="row" href="#/checkout/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(readingText(u))}</div></div><span class="chev">›</span></a>`).join('')}</div>`;
+    <h2>Check out a vehicle</h2><div class="card">${list(trucks) || '<div class="row muted">All vehicles are out.</div>'}</div>
+    <h2>Check out a trailer</h2><div class="card">${list(trailers) || '<div class="row muted">All trailers are out.</div>'}</div>`;
 }
 
 // ---------- Machines / cart / trailer: checklist + reading ----------
@@ -519,6 +539,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
