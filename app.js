@@ -22,6 +22,7 @@ const todayISO = () => { const d = new Date(); return new Date(d.getTime() - d.g
 const unitById = (id) => S.units.find((u) => u.id === id);
 const isTruck = (u) => u && u.checklist_group === 'truck';
 const isTrailer = (u) => u && u.category === 'trailer';
+const isLift = (u) => u && u.checklist_group === 'lift';
 const STATUS_LABEL = { overdue: 'Overdue', due_soon: 'Due soon', ok: 'OK', unknown: 'Unknown' };
 const RANK = { overdue: 0, due_soon: 1, unknown: 2, ok: 3 };
 
@@ -78,7 +79,7 @@ async function savePhoto(file, unitId, extra = {}) {
 }
 async function showLastPhoto(unitId) {
   const box = document.getElementById('lastphoto'); if (!box) return;
-  const { data } = await sb.from('return_photos').select('path,taken_at,note').eq('unit_id', unitId).or('note.is.null,note.not.like.DAMAGE:*').order('taken_at', { ascending: false }).limit(1);
+  const { data } = await sb.from('return_photos').select('path,taken_at,note').eq('unit_id', unitId).or('note.is.null,and(note.not.like.DAMAGE:*,note.not.like.CHECK-OUT*)').order('taken_at', { ascending: false }).limit(1);
   if (!data || !data.length) return;
   const { data: url } = await sb.storage.from('return-photos').createSignedUrl(data[0].path, 3600);
   if (!url) return;
@@ -196,7 +197,7 @@ async function route() {
       await loadAll(); markTab();
     }
     const views = { home: viewHome, units: () => viewUnits('vehicles'), vehicles: () => viewUnits('vehicles'), machines: () => viewUnits('machines'),
-      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
+      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, liftout: viewLiftOut, liftin: viewLiftIn, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
       use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, 'shop-move': viewShopMove, 'shop-run': viewShopRun,
       'shop-hazer': viewShopHazer, 'shop-supply': viewShopSupply, 'shop-history': viewShopHistory, more: viewMore, owner: viewOwner,
       'owner-unit': viewOwnerUnit, 'owner-add': viewOwnerAdd, password: viewPassword };
@@ -211,8 +212,8 @@ async function route() {
 function tabFor(page, a) {
   if (['units', 'vehicles'].includes(page)) return 'vehicles';
   if (page === 'machines') return 'machines';
-  if (['unit', 'checkout', 'use', 'service', 'history'].includes(page)) return unitById(a)?.category === 'machine' ? 'machines' : 'vehicles';
-  if (['out', 'checkin', 'trip', 'unhook', 'hookup'].includes(page)) return 'out';
+  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout'].includes(page)) return unitById(a)?.category === 'machine' ? 'machines' : 'vehicles';
+  if (['out', 'checkin', 'trip', 'unhook', 'hookup', 'liftin'].includes(page)) return 'out';
   if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
   if (page && page.startsWith('shop')) return 'shop';
   return 'home';
@@ -245,6 +246,8 @@ async function viewHome() {
 }
 function tripRow(t) {
   const v = unitById(t.vehicle_id), trs = hooksOnTrip(t.id).map((h) => unitById(h.trailer_id)?.name).filter(Boolean);
+  if (isLift(v)) return `<a class="row" href="#/liftin/${t.id}"><div class="grow"><div class="t">${esc(v?.name)}</div>
+    <div class="s">At ${esc(t.destination || '?')} · out since ${fmtDate(t.out_at)} at ${num(t.out_hours)} h</div></div><span class="pill out">Open ›</span></a>`;
   return `<a class="row" href="#/trip/${t.id}"><div class="grow"><div class="t">${esc(v?.name)}${trs.length ? ' + ' + esc(trs.join(', ')) : ''}</div>
     <div class="s">Out since ${fmtDate(t.out_at)} at ${num(t.out_miles)} mi</div></div><span class="pill out">Open ›</span></a>`;
 }
@@ -252,6 +255,7 @@ function tripRow(t) {
 // ---------- One trip: check in, unhook a trailer, hook up a trailer ----------
 function viewTrip(tripId) {
   const t = S.openTrips.find((x) => x.id === tripId); if (!t) { location.hash = '#/out'; return; }
+  if (isLift(unitById(t.vehicle_id))) return viewLiftIn(tripId);
   const v = unitById(t.vehicle_id); setTitle(v?.name || 'Trip', true);
   const hs = hooksOnTrip(t.id);
   $view.innerHTML = `<p class="muted" style="margin-top:0">Out since ${fmtDate(t.out_at)} at <b>${num(t.out_miles)} mi</b>.</p>
@@ -349,6 +353,9 @@ function viewUnit(id) {
       <form id="bs-form" hidden>${photoField('bs', 'Photo of where it\'s parked (required)')}${damageField('bs', u.name)}<button class="btn" type="submit">Mark back at the shop</button></form>`;
     else actions = `<a class="btn" href="#/checkout/${u.id}">Check out (going out)</a><p class="small muted">You'll pick the truck pulling it. Towed miles are added when the truck checks in.</p>`;
   }
+  else if (isLift(u)) actions = trip
+    ? `<div class="banner amber">Out at ${esc(trip.destination || '?')} since ${fmtDate(trip.out_at)}.</div><a class="btn" href="#/liftin/${trip.id}">Check in (back at the shop)</a>`
+    : `<a class="btn" href="#/liftout/${u.id}">Check out (going out)</a><a class="btn secondary" href="#/use/${u.id}">Just log hours</a>`;
   else actions = `<a class="btn" href="#/use/${u.id}">${u.tracks_hours ? 'Prep / log hours' : 'Run checklist'}</a>`;
   const row = (s) => `<a class="row" href="#/service/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
     <div class="s">${esc(dueText(s))}${remainingText(s, u) ? ' · ' + esc(remainingText(s, u)) : ''}</div></div><span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`;
@@ -474,6 +481,7 @@ function confirmLower(what, v, last) { return window.confirm(`That's lower than 
 // ---------- Check in ----------
 function viewCheckin(tripId) {
   const t = S.openTrips.find((x) => x.id === tripId); if (!t) { location.hash = '#/out'; return; }
+  if (isLift(unitById(t.vehicle_id))) return viewLiftIn(tripId);
   const u = unitById(t.vehicle_id), hs = hooksOnTrip(t.id);
   setTitle('Check in ' + (u?.name || ''), true);
   const names = hs.map((h) => unitById(h.trailer_id)?.name).filter(Boolean);
@@ -554,6 +562,63 @@ function viewCheckin(tripId) {
   };
 }
 
+// ---------- Scissor lifts: check out / check in ----------
+function viewLiftOut(id) {
+  const u = unitById(id); if (!u) return viewUnits('machines');
+  setTitle('Check out ' + u.name, true);
+  if (openTripFor(u.id)) { $view.innerHTML = '<div class="banner amber">This lift is already out. Check it in first.</div>'; return; }
+  $view.innerHTML = `<form id="f">
+    <label for="hr">Hour meter now <span class="muted small">(last: ${num(u.current_hours)})</span></label>
+    <input id="hr" type="number" inputmode="decimal" step="0.1" required>
+    <label for="dest">Where is it going?</label><input id="dest" required placeholder="e.g. Smith wedding, Boulder">
+    ${checklistHTML(u, 'u')}
+    ${photoField('out', `Photo of ${esc(u.name)} (required)`)}
+    <button class="btn" type="submit">Check out</button></form>`;
+  wireChecklists(); wirePhotos();
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const hv = Number(document.getElementById('hr').value), dest = document.getElementById('dest').value.trim();
+    if (!dest) return toast('Where is it going?');
+    if (u.current_hours != null && hv < Number(u.current_hours) && !confirmLower('hours', hv, u.current_hours)) return;
+    const c = readChecklist('u');
+    if (c.missing) return toast(`Answer all checklist items (${c.missing} left)`);
+    if (!photoFile('out')) return toast(`Take a photo of ${u.name}`);
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving…';
+    const fail = (m) => { btn.disabled = false; btn.textContent = 'Check out'; toast(m); };
+    const { data: trip, error } = await sb.from('trips').insert({ vehicle_id: u.id, out_hours: hv, out_by: S.user.id, destination: dest }).select().single();
+    if (error) return fail('Error: ' + error.message);
+    const perr = await savePhoto(photoFile('out'), u.id, { trip_id: trip.id, note: 'CHECK-OUT: ' + dest });
+    if (perr) return fail('Checked out, but the photo failed: ' + perr);
+    if (c.results.length) await sb.from('checklist_runs').insert({ unit_id: u.id, trip_id: trip.id, results: c.results, failed_count: c.failed });
+    toast(c.failed ? `Checked out. ${c.failed} problem(s) noted.` : 'Checked out'); location.hash = '#/home';
+  };
+}
+function viewLiftIn(tripId) {
+  const t = S.openTrips.find((x) => x.id === tripId); if (!t) { location.hash = '#/out'; return; }
+  const u = unitById(t.vehicle_id);
+  setTitle('Check in ' + (u?.name || ''), true);
+  $view.innerHTML = `<form id="f">
+    <p class="muted" style="margin-top:0">Went to <b>${esc(t.destination || '?')}</b> on ${fmtDate(t.out_at)} at <b>${num(t.out_hours)} h</b>.</p>
+    <label for="hr">Hour meter now</label><input id="hr" type="number" inputmode="decimal" step="0.1" required min="${t.out_hours ?? 0}">
+    ${photoField('v', `Photo of ${esc(u?.name)} where it's parked (required)`)}
+    ${damageField('v', u?.name)}
+    <button class="btn" type="submit">Check in</button></form>`;
+  wirePhotos();
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const hv = Number(document.getElementById('hr').value);
+    if (t.out_hours != null && hv < Number(t.out_hours)) return toast('Hours must be at least ' + num(t.out_hours));
+    if (!photoFile('v')) return toast(`Take a photo of ${u?.name} where it's parked`);
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving…';
+    const fail = (m) => { btn.disabled = false; btn.textContent = 'Check in'; toast(m); };
+    const perr = await savePhoto(photoFile('v'), u.id, { trip_id: t.id }); if (perr) return fail('Photo error: ' + perr);
+    const derr = await saveDamage('v', u.id, { trip_id: t.id }); if (derr) return fail('Damage note error: ' + derr);
+    const { error } = await sb.from('trips').update({ in_at: new Date().toISOString(), in_hours: hv, in_by: S.user.id }).eq('id', t.id);
+    if (error) return fail('Error: ' + error.message);
+    toast(`Checked in. ${num(hv - (t.out_hours || 0))} h used.`); location.hash = '#/home';
+  };
+}
+
 // ---------- Out tab ----------
 function viewOut() {
   setTitle('Out', false);
@@ -562,7 +627,8 @@ function viewOut() {
   const list = (arr) => arr.map((u) => { const st = isTrailer(u) ? trailerState(u.id) : {}; return `<a class="row" href="#/checkout/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${st.state === 'dropped' ? 'Left at ' + esc(st.off_location) : esc(readingText(u))}</div></div><span class="chev">›</span></a>`; }).join('');
   $view.innerHTML = `${S.openTrips.length ? `<h2>Out now — tap to check in or drop a trailer</h2><div class="card">${S.openTrips.map(tripRow).join('')}</div>` : '<div class="banner green">Nothing is checked out.</div>'}
     <h2>Check out a vehicle</h2><div class="card">${list(trucks) || '<div class="row muted">All vehicles are out.</div>'}</div>
-    <h2>Check out a trailer</h2><div class="card">${list(trailers) || '<div class="row muted">All trailers are out.</div>'}</div>`;
+    <h2>Check out a trailer</h2><div class="card">${list(trailers) || '<div class="row muted">All trailers are out.</div>'}</div>
+    <h2>Check out a scissor lift</h2><div class="card">${S.units.filter((u) => isLift(u) && !openTripFor(u.id)).map((u) => `<a class="row" href="#/liftout/${u.id}"><div class="grow"><div class="t">${esc(u.name)}</div><div class="s">${esc(readingText(u))}</div></div><span class="chev">›</span></a>`).join('') || '<div class="row muted">All lifts are out.</div>'}</div>`;
 }
 
 // ---------- Machines / cart / trailer: checklist + reading ----------
@@ -636,7 +702,7 @@ async function viewHistory(unitId) {
   const ev = [
     ...(logs.data || []).map((l) => ({ at: l.performed_on, t: '🔧 ' + (l.service_items?.name || 'Service'), s: [l.description, l.miles != null && num(l.miles) + ' mi', l.hours != null && num(l.hours) + ' h', l.cost != null && '$' + l.cost].filter(Boolean).join(' · ') })),
     ...(runs.data || []).map((r) => ({ at: r.run_at, t: r.failed_count ? `⚠️ Checklist: ${r.failed_count} problem(s)` : '✅ Checklist OK', s: (r.results || []).filter((x) => !x.ok).map((x) => x.item + (x.note ? ': ' + x.note : '')).join('; ') })),
-    ...ph.map((p, i) => ({ at: p.taken_at, t: (p.note || '').startsWith('DAMAGE:') ? '📷 Damage photo' : '📷 Parking photo', url: urls[i]?.signedUrl })),
+    ...ph.map((p, i) => ({ at: p.taken_at, t: (p.note || '').startsWith('DAMAGE:') ? '📷 Damage photo' : (p.note || '').startsWith('CHECK-OUT') ? '📷 Check-out photo' : '📷 Parking photo', s: (p.note || '').startsWith('CHECK-OUT') ? p.note.slice(11) : '', url: urls[i]?.signedUrl })),
     ...(reads.data || []).map((r) => ({ at: r.recorded_at, t: '📍 Reading', s: [r.miles != null && num(r.miles) + ' mi', r.hours != null && num(r.hours) + ' h', r.note].filter(Boolean).join(' · ') }))
   ].sort((a, b) => String(b.at).localeCompare(String(a.at)));
   $view.innerHTML = ev.length ? `<div class="card">${ev.map((e) => `<div class="row"><div class="grow"><div class="t">${esc(e.t)}</div><div class="s">${fmtDate(e.at)}${e.s ? ' · ' + esc(e.s) : ''}</div></div>${e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener"><img src="${esc(e.url)}" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:8px"></a>` : ''}</div>`).join('')}</div>` : '<p class="muted">Nothing logged yet.</p>';
@@ -770,6 +836,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
