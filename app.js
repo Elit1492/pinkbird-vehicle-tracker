@@ -214,7 +214,7 @@ async function route() {
 function tabFor(page, a) {
   if (['units', 'vehicles'].includes(page)) return 'vehicles';
   if (page === 'machines') return 'machines';
-  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout', 'docs'].includes(page)) return unitById(a)?.category === 'machine' ? 'machines' : 'vehicles';
+  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout', 'docs'].includes(page)) { const u = unitById(a); return EQUIPMENT_GROUPS.includes(u?.checklist_group) ? 'shop' : u?.category === 'machine' ? 'machines' : 'vehicles'; }
   if (['out', 'checkin', 'trip', 'unhook', 'hookup', 'liftin'].includes(page)) return 'out';
   if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
   if (page && page.startsWith('shop')) return 'shop';
@@ -318,14 +318,15 @@ function viewHookup(tripId) {
 }
 
 // ---------- Units ----------
-const MACHINE_GROUPS = [['Generators', 'generator'], ['Lifts', 'lift'], ['Hazers', 'hazer']];
+const MACHINE_GROUPS = [['Generators', 'generator'], ['Lifts', 'lift']];
+const EQUIPMENT_GROUPS = ['hazer'];  // shown on the Equipment (shop) tab, not Machines
 function viewUnits(kind) {
   const machines = kind === 'machines';
   setTitle(machines ? 'Machines' : 'Vehicles', false);
   const known = MACHINE_GROUPS.map((g) => g[1]);
   const groups = machines
     ? [...MACHINE_GROUPS.map(([label, g]) => [label, (u) => u.category === 'machine' && u.checklist_group === g]),
-       ['Other machines', (u) => u.category === 'machine' && !known.includes(u.checklist_group)]]
+       ['Other machines', (u) => u.category === 'machine' && !known.includes(u.checklist_group) && !EQUIPMENT_GROUPS.includes(u.checklist_group)]]
     : [['Vehicles', (u) => u.category === 'vehicle'], ['Trailers', (u) => u.category === 'trailer']];
   $view.innerHTML = groups.map(([label, f]) => {
     const list = S.units.filter(f); if (!list.length) return '';
@@ -923,6 +924,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();

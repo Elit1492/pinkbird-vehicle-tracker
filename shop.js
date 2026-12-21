@@ -50,12 +50,12 @@ function shopHomeHTML() {
   if (t.buy.length) rows.push(['Buy / order', t.buy.join(' · ')]);
   if (t.topoff.length) rows.push(['Hazers to top off', t.topoff.map((h) => h.name).join(', ')]);
   if (!rows.length) return '';
-  return `<h2>Shop</h2><div class="card">${rows.map(([a, b]) => `<a class="row" href="#/shop"><div class="grow"><div class="t">${esc(a)}</div><div class="s">${esc(b)}</div></div><span class="chev">›</span></a>`).join('')}</div>`;
+  return `<h2>Equipment</h2><div class="card">${rows.map(([a, b]) => `<a class="row" href="#/shop"><div class="grow"><div class="t">${esc(a)}</div><div class="s">${esc(b)}</div></div><span class="chev">›</span></a>`).join('')}</div>`;
 }
 
 // ---------- Shop tab ----------
 async function viewShop() {
-  setTitle('Shop', false);
+  setTitle('Equipment', false);
   await loadShop();
   const t = shopTodo();
   let html = '';
@@ -242,7 +242,8 @@ async function viewShopHazer(unitId) {
       ${drum ? `<label for="dl">Haze drum level now, % <span class="muted small">(optional, last ${drum.level_percent == null ? '—' : num(drum.level_percent) + '%'})</span></label><input id="dl" type="number" inputmode="numeric" min="0" max="100">` : ''}
       <button class="btn" type="submit">Save</button></form>
     ${clean ? `<a class="btn secondary" href="#/service/${unitId}/${clean.service_item_id}">Log a cleaning</a>
-      <p class="small muted">Cleaning: run Chauvet FCQ cleaner 60–90 s at full output, then distilled water at least 30 s. Due every 40 h or 60 days.</p>` : ''}`;
+      <p class="small muted">Cleaning: run Chauvet FCQ cleaner 60–90 s at full output, then distilled water at least 30 s. Due every 40 h or 60 days.</p>` : ''}
+    <a class="btn secondary" href="#/unit/${unitId}">Service schedule, papers and history</a>`;
   document.getElementById('f').onsubmit = async (e) => {
     e.preventDefault();
     const ran = hr.value === '' ? null : Number(hr.value);
@@ -297,7 +298,7 @@ async function viewShopSupply(itemId) {
 
 // ---------- History ----------
 async function viewShopHistory() {
-  setTitle('Shop history', true);
+  setTitle('Equipment history', true);
   if (!S.shop) await loadShop();
   const [moves, levels, tops] = await Promise.all([
     sb.from('shop_moves').select('*').order('moved_at', { ascending: false }).limit(60),
