@@ -23,8 +23,8 @@ const unitById = (id) => S.units.find((u) => u.id === id);
 const isTruck = (u) => u && u.checklist_group === 'truck';
 const isTrailer = (u) => u && u.category === 'trailer';
 const isLift = (u) => u && u.checklist_group === 'lift';
-const STATUS_LABEL = { overdue: 'Overdue', due_soon: 'Due soon', ok: 'OK', unknown: 'Unknown' };
-const RANK = { overdue: 0, due_soon: 1, unknown: 2, ok: 3 };
+const STATUS_LABEL = { overdue: 'Overdue', due_soon: 'Due soon', ok: 'OK', unknown: 'Unknown', record: 'Record' };
+const RANK = { overdue: 0, due_soon: 1, unknown: 2, ok: 3, record: 4 };
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -136,7 +136,9 @@ async function loadAll() {
     sb.from('trailer_hookups').select('*').is('off_at', null)
   ]);
   for (const r of [units, status, trips, idle, checklist, trailers, hooks]) if (r.error) throw r.error;
-  S.units = units.data; S.status = status.data; S.openTrips = trips.data; S.idle = idle.data; S.checklist = checklist.data; S.trailers = trailers.data; S.hooks = hooks.data;
+  S.units = units.data;
+  // items with no interval (brake pads, rotors…) are repair records only: never due, never 'unknown'
+  S.status = status.data.map((r) => r.interval_miles == null && r.interval_hours == null && r.interval_days == null ? { ...r, status: 'record' } : r); S.openTrips = trips.data; S.idle = idle.data; S.checklist = checklist.data; S.trailers = trailers.data; S.hooks = hooks.data;
   S.loadedAt = Date.now();
   document.getElementById('sync').textContent = '';
 }
@@ -197,7 +199,7 @@ async function route() {
       await loadAll(); markTab();
     }
     const views = { home: viewHome, units: () => viewUnits('vehicles'), vehicles: () => viewUnits('vehicles'), machines: () => viewUnits('machines'),
-      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, liftout: viewLiftOut, liftin: viewLiftIn, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
+      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, liftout: viewLiftOut, liftin: viewLiftIn, docs: viewDocs, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
       use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, 'shop-move': viewShopMove, 'shop-run': viewShopRun,
       'shop-hazer': viewShopHazer, 'shop-supply': viewShopSupply, 'shop-history': viewShopHistory, more: viewMore, owner: viewOwner,
       'owner-unit': viewOwnerUnit, 'owner-add': viewOwnerAdd, password: viewPassword };
@@ -212,7 +214,7 @@ async function route() {
 function tabFor(page, a) {
   if (['units', 'vehicles'].includes(page)) return 'vehicles';
   if (page === 'machines') return 'machines';
-  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout'].includes(page)) return unitById(a)?.category === 'machine' ? 'machines' : 'vehicles';
+  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout', 'docs'].includes(page)) return unitById(a)?.category === 'machine' ? 'machines' : 'vehicles';
   if (['out', 'checkin', 'trip', 'unhook', 'hookup', 'liftin'].includes(page)) return 'out';
   if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
   if (page && page.startsWith('shop')) return 'shop';
@@ -338,7 +340,8 @@ function viewUnit(id) {
   setTitle(u.name, true);
   const trip = openTripFor(u.id);
   const items = S.status.filter((s) => s.unit_id === u.id).sort((x, y) => RANK[x.status] - RANK[y.status] || x.name.localeCompare(y.name));
-  const svc = items.filter((s) => s.kind !== 'check'), chk = items.filter((s) => s.kind === 'check');
+  const rec = items.filter((s) => s.status === 'record').sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const svc = items.filter((s) => s.kind !== 'check' && s.status !== 'record'), chk = items.filter((s) => s.kind === 'check' && s.status !== 'record');
   let actions = '';
   if (isTruck(u)) actions = trip && trip.vehicle_id === u.id
     ? `<a class="btn" href="#/checkin/${trip.id}">Check in (back at the shop)</a>`
@@ -370,8 +373,11 @@ function viewUnit(id) {
     <div id="lastphoto"></div>
     <div class="btns"><a class="btn secondary" href="#/service/${u.id}">Log service</a><a class="btn secondary" href="#/history/${u.id}">History</a></div>
     ${svc.length ? `<h2>Service schedule</h2><div class="card">${svc.map(row).join('')}</div>` : ''}
-    ${chk.length ? `<h2>Regular checks</h2><div class="card">${chk.map(row).join('')}</div>` : ''}`;
-  showLastPhoto(u.id);
+    ${chk.length ? `<h2>Regular checks</h2><div class="card">${chk.map(row).join('')}</div>` : ''}
+    ${rec.length ? `<h2>Replacement records</h2><div class="card">${rec.map((s) => `<a class="row" href="#/service/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
+      <div class="s">${s.last_done_on ? 'Last done ' + fmtDate(s.last_done_on) + (s.last_done_miles != null ? ' at ' + num(s.last_done_miles) + ' mi' : '') : 'Not logged yet · tap to log'}</div></div><span class="chev">›</span></a>`).join('')}</div>` : ''}
+    <div id="records"></div>`;
+  showLastPhoto(u.id); showRecords(u.id);
   const bs = document.getElementById('back-shop');
   if (bs) {
     wirePhotos();
@@ -391,6 +397,80 @@ function viewUnit(id) {
     };
   }
 }
+// ---------- service records: photos + documents (copied to Google Drive by a script) ----------
+const FILE_ACCEPT = 'image/*,application/pdf,.pdf,.doc,.docx,.xls,.xlsx,.txt,.heic';
+const filesField = (label) => `<label for="sf">${label} <span class="muted small">(optional)</span></label>
+  <label class="photo" for="sf"><input id="sf" type="file" accept="${FILE_ACCEPT}" multiple hidden><span>📎 Add photos or documents</span></label>
+  <div id="sf-list" class="small muted"></div>`;
+const pickedFiles = [];
+function wireFiles() {
+  pickedFiles.length = 0;
+  const inp = document.getElementById('sf'), list = document.getElementById('sf-list');
+  const draw = () => { list.innerHTML = pickedFiles.map((f, i) => `<div class="row" style="padding:6px 0"><div class="grow">${f.type.startsWith('image/') ? '📷' : '📄'} ${esc(f.name)}</div><button type="button" class="link" data-i="${i}" style="border:0;background:none;color:var(--red);font:inherit">Remove</button></div>`).join('');
+    list.querySelectorAll('button[data-i]').forEach((b) => b.onclick = () => { pickedFiles.splice(Number(b.dataset.i), 1); draw(); }); };
+  inp.onchange = () => { for (const f of inp.files) pickedFiles.push(f); inp.value = ''; draw(); };
+}
+// Uploads one record file; returns an error message or null
+async function saveServiceFile(file, unitId, logId, title, docType) {
+  const isImg = file.type.startsWith('image/') && !/heic|heif/i.test(file.type);
+  const blob = isImg ? await shrinkPhoto(file) : file;
+  let name = file.name || 'file';
+  if (isImg && blob !== file) name = name.replace(/\.[^.]+$/, '') + '.jpg';
+  const safe = name.replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
+  const path = `${unitId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safe}`;
+  const up = await sb.storage.from('service-files').upload(path, blob, { contentType: blob.type || file.type || 'application/octet-stream' });
+  if (up.error) return `${name}: ${up.error.message}`;
+  const r = await sb.from('service_files').insert({ unit_id: unitId, service_log_id: logId || null, title: title || null, doc_type: docType || null, file_name: name, mime: blob.type || file.type || null, size_bytes: blob.size, path });
+  return r.error ? `${name}: ${r.error.message}` : null;
+}
+async function uploadPicked(unitId, logId, title, btn, docType) {
+  const errs = [];
+  for (let i = 0; i < pickedFiles.length; i++) {
+    if (btn) btn.textContent = `Uploading ${i + 1} of ${pickedFiles.length}…`;
+    const e = await saveServiceFile(pickedFiles[i], unitId, logId, title, docType); if (e) errs.push(e);
+  }
+  return errs;
+}
+async function signedFiles(rows) {
+  if (!rows.length) return [];
+  const { data } = await sb.storage.from('service-files').createSignedUrls(rows.map((r) => r.path), 3600);
+  return rows.map((r, i) => ({ ...r, url: data?.[i]?.signedUrl }));
+}
+const fileIcon = (f) => (f.mime || '').startsWith('image/') ? '📷' : '📄';
+const PAPER_TYPES = ['Title', 'Registration', 'Insurance card', 'Manual', 'Other'];
+async function showRecords(unitId) {
+  const box = document.getElementById('records'); if (!box) return;
+  const { data } = await sb.from('service_files').select('*, service_logs(performed_on, description, service_items(name))').eq('unit_id', unitId).order('uploaded_at', { ascending: false }).limit(60);
+  const rows = await signedFiles(data || []);
+  const papers = rows.filter((f) => !f.service_log_id).sort((a, b) => PAPER_TYPES.indexOf(a.doc_type) - PAPER_TYPES.indexOf(b.doc_type));
+  const recs = rows.filter((f) => f.service_log_id);
+  const line = (f, sub) => `<a class="row" href="${esc(f.url || '#')}" target="_blank" rel="noopener">
+      <div class="grow"><div class="t">${fileIcon(f)} ${esc(f.title || f.file_name)}</div><div class="s">${sub}</div></div><span class="chev">›</span></a>`;
+  box.innerHTML = `<h2>Papers</h2><div class="card">${papers.map((f) => line(f, `Added ${fmtDate(f.uploaded_at)}`)).join('') || '<div class="row muted">No title, registration or insurance card yet.</div>'}</div>
+    <a class="btn secondary" href="#/docs/${unitId}">Add a paper (title, registration, insurance…)</a>
+    <h2>Service records</h2><div class="card">${recs.map((f) => line(f, `${fmtDate(f.service_logs?.performed_on || f.uploaded_at)} · ${esc(f.service_logs?.service_items?.name || f.service_logs?.description || 'Service')}`)).join('') || '<div class="row muted">No service photos or receipts yet. Add them when you log a service.</div>'}</div>`;
+}
+function viewDocs(unitId) {
+  const u = unitById(unitId); if (!u) return viewUnits();
+  setTitle('Add a paper', true);
+  $view.innerHTML = `<form id="f"><p class="muted" style="margin-top:0"><b>${esc(u.name)}</b></p>
+    <label for="ty">What is it?</label><select id="ty" required><option value="">Pick one…</option>${PAPER_TYPES.map((t) => `<option>${t}</option>`).join('')}</select>
+    <label for="ti">Details <span class="muted small">(optional)</span></label><input id="ti" placeholder="e.g. 2027, Progressive, Genie manual">
+    ${filesField('Files').replace(' <span class="muted small">(optional)</span>', '')}
+    <button class="btn" type="submit">Save</button></form>`;
+  wireFiles();
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    if (!pickedFiles.length) return toast('Add at least one photo or document');
+    const ty = document.getElementById('ty').value; if (!ty) return toast('Pick what it is');
+    const det = document.getElementById('ti').value.trim();
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+    const errs = await uploadPicked(u.id, null, det ? `${ty} - ${det}` : ty, btn, ty);
+    if (errs.length) { btn.disabled = false; btn.textContent = 'Save'; return toast('Upload failed: ' + errs.join('; ')); }
+    toast('Saved'); location.hash = '#/unit/' + u.id;
+  };
+}
+
 // ---------- checklist component ----------
 function checklistFor(u) {
   return S.checklist.filter((c) => c.checklist_group === u.checklist_group && (!c.only_unit_codes || c.only_unit_codes.includes(u.code)));
@@ -669,22 +749,26 @@ async function viewLogService(unitId, itemId) {
     ${u.tracks_hours ? `<label for="hr">Hours when done</label><input id="hr" type="number" inputmode="decimal" step="0.1" value="${u.current_hours ?? ''}">` : ''}
     <label for="ds">Notes / parts used</label><textarea id="ds"></textarea>
     <label for="co">Cost (optional)</label><input id="co" type="number" inputmode="decimal" step="0.01">
+    ${filesField('Photos, receipts, invoices')}
     <button class="btn" type="submit">Mark done</button></form>`;
+  wireFiles();
   document.getElementById('f').onsubmit = async (e) => {
     e.preventDefault();
     const it = document.getElementById('it').value || null, ds = document.getElementById('ds').value.trim();
     if (!it && !ds) return toast('Pick an item or describe what was done');
     const val = (id) => { const el = document.getElementById(id); return el && el.value !== '' ? Number(el.value) : null; };
-    const btn = e.target.querySelector('button'); btn.disabled = true;
-    const { error } = await sb.from('service_logs').insert({ unit_id: u.id, service_item_id: it, performed_on: document.getElementById('dt').value,
-      miles: val('mi'), hours: val('hr'), description: ds || null, cost: val('co') });
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+    const { data: log, error } = await sb.from('service_logs').insert({ unit_id: u.id, service_item_id: it, performed_on: document.getElementById('dt').value,
+      miles: val('mi'), hours: val('hr'), description: ds || null, cost: val('co') }).select('id').single();
     if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    const ferrs = await uploadPicked(u.id, log.id, null, btn);
+    if (ferrs.length) toast('Service logged, but some files failed: ' + ferrs.join('; '));
     // A higher reading than what's on file also updates the unit's current reading
     const m = val('mi'), h = val('hr');
     if ((m != null && (u.current_miles == null || m > Number(u.current_miles))) || (h != null && (u.current_hours == null || h > Number(u.current_hours))))
       await sb.from('readings').insert({ unit_id: u.id, miles: m != null && (u.current_miles == null || m > Number(u.current_miles)) ? m : null,
         hours: h != null && (u.current_hours == null || h > Number(u.current_hours)) ? h : null, note: 'Reading at service' });
-    toast('Logged'); history.back();
+    if (!ferrs.length) toast(pickedFiles.length ? `Logged with ${pickedFiles.length} file(s)` : 'Logged'); history.back();
   };
 }
 
@@ -692,20 +776,23 @@ async function viewLogService(unitId, itemId) {
 async function viewHistory(unitId) {
   const u = unitById(unitId); if (!u) return viewUnits();
   setTitle(u.name + ' history', true);
-  const [logs, runs, reads, photos] = await Promise.all([
+  const [logs, runs, reads, photos, sfiles] = await Promise.all([
     sb.from('service_logs').select('*, service_items(name)').eq('unit_id', u.id).order('performed_on', { ascending: false }).limit(50),
     sb.from('checklist_runs').select('*').eq('unit_id', u.id).order('run_at', { ascending: false }).limit(20),
     sb.from('readings').select('*').eq('unit_id', u.id).order('recorded_at', { ascending: false }).limit(20),
-    sb.from('return_photos').select('*').eq('unit_id', u.id).order('taken_at', { ascending: false }).limit(20)]);
+    sb.from('return_photos').select('*').eq('unit_id', u.id).order('taken_at', { ascending: false }).limit(20),
+    sb.from('service_files').select('*').eq('unit_id', u.id).order('uploaded_at', { ascending: false }).limit(50)]);
+  const sf = await signedFiles(sfiles.data || []);
   const ph = photos.data || [];
   const urls = ph.length ? ((await sb.storage.from('return-photos').createSignedUrls(ph.map((p) => p.path), 3600)).data || []) : [];
   const ev = [
     ...(logs.data || []).map((l) => ({ at: l.performed_on, t: '🔧 ' + (l.service_items?.name || 'Service'), s: [l.description, l.miles != null && num(l.miles) + ' mi', l.hours != null && num(l.hours) + ' h', l.cost != null && '$' + l.cost].filter(Boolean).join(' · ') })),
     ...(runs.data || []).map((r) => ({ at: r.run_at, t: r.failed_count ? `⚠️ Checklist: ${r.failed_count} problem(s)` : '✅ Checklist OK', s: (r.results || []).filter((x) => !x.ok).map((x) => x.item + (x.note ? ': ' + x.note : '')).join('; ') })),
+    ...sf.map((f) => ({ at: f.uploaded_at, t: `📎 ${f.title || f.file_name}`, s: '', url: f.url, link: !(f.mime || '').startsWith('image/') })),
     ...ph.map((p, i) => ({ at: p.taken_at, t: (p.note || '').startsWith('DAMAGE:') ? '📷 Damage photo' : (p.note || '').startsWith('CHECK-OUT') ? '📷 Check-out photo' : '📷 Parking photo', s: (p.note || '').startsWith('CHECK-OUT') ? p.note.slice(11) : '', url: urls[i]?.signedUrl })),
     ...(reads.data || []).map((r) => ({ at: r.recorded_at, t: '📍 Reading', s: [r.miles != null && num(r.miles) + ' mi', r.hours != null && num(r.hours) + ' h', r.note].filter(Boolean).join(' · ') }))
   ].sort((a, b) => String(b.at).localeCompare(String(a.at)));
-  $view.innerHTML = ev.length ? `<div class="card">${ev.map((e) => `<div class="row"><div class="grow"><div class="t">${esc(e.t)}</div><div class="s">${fmtDate(e.at)}${e.s ? ' · ' + esc(e.s) : ''}</div></div>${e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener"><img src="${esc(e.url)}" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:8px"></a>` : ''}</div>`).join('')}</div>` : '<p class="muted">Nothing logged yet.</p>';
+  $view.innerHTML = ev.length ? `<div class="card">${ev.map((e) => `<div class="row"><div class="grow"><div class="t">${esc(e.t)}</div><div class="s">${fmtDate(e.at)}${e.s ? ' · ' + esc(e.s) : ''}</div></div>${e.url && e.link ? `<a href="${esc(e.url)}" target="_blank" rel="noopener" class="small">Open</a>` : e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener"><img src="${esc(e.url)}" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:8px"></a>` : ''}</div>`).join('')}</div>` : '<p class="muted">Nothing logged yet.</p>';
 }
 
 // ---------- Shop: see shop.js ----------
@@ -836,6 +923,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
