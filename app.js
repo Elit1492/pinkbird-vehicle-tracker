@@ -93,7 +93,7 @@ function dueText(s) {
   if (s.due_miles != null) bits.push(num(s.due_miles) + ' mi');
   if (s.due_hours != null) bits.push(num(s.due_hours) + ' h');
   if (s.due_on) bits.push(fmtDate(s.due_on));
-  return bits.length ? 'Due ' + bits.join(' or ') : 'Last done unknown';
+  return bits.length ? (s.override_active ? 'Set by hand: due ' : 'Due ') + bits.join(' or ') : 'Last done unknown';
 }
 function remainingText(s, u) {
   const bits = [];
@@ -138,7 +138,7 @@ async function loadAll() {
   for (const r of [units, status, trips, idle, checklist, trailers, hooks]) if (r.error) throw r.error;
   S.units = units.data;
   // items with no interval (brake pads, rotors…) are repair records only: never due, never 'unknown'
-  S.status = status.data.map((r) => r.interval_miles == null && r.interval_hours == null && r.interval_days == null ? { ...r, status: 'record' } : r); S.openTrips = trips.data; S.idle = idle.data; S.checklist = checklist.data; S.trailers = trailers.data; S.hooks = hooks.data;
+  S.status = status.data.map((r) => r.interval_miles == null && r.interval_hours == null && r.interval_days == null && !r.override_active ? { ...r, status: 'record' } : r); S.openTrips = trips.data; S.idle = idle.data; S.checklist = checklist.data; S.trailers = trailers.data; S.hooks = hooks.data;
   S.loadedAt = Date.now();
   document.getElementById('sync').textContent = '';
 }
@@ -199,7 +199,7 @@ async function route() {
       await loadAll(); markTab();
     }
     const views = { home: viewHome, units: () => viewUnits('vehicles'), vehicles: () => viewUnits('vehicles'), machines: () => viewUnits('machines'),
-      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, liftout: viewLiftOut, liftin: viewLiftIn, docs: viewDocs, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
+      trip: viewTrip, unhook: viewUnhook, hookup: viewHookup, liftout: viewLiftOut, liftin: viewLiftIn, docs: viewDocs, due: viewDue, out: viewOut, unit: viewUnit, checkout: viewCheckout, checkin: viewCheckin,
       use: viewUse, service: viewLogService, history: viewHistory, shop: viewShop, 'shop-move': viewShopMove, 'shop-run': viewShopRun,
       'shop-hazer': viewShopHazer, 'shop-supply': viewShopSupply, 'shop-history': viewShopHistory, more: viewMore, owner: viewOwner,
       'owner-unit': viewOwnerUnit, 'owner-add': viewOwnerAdd, password: viewPassword };
@@ -214,7 +214,7 @@ async function route() {
 function tabFor(page, a) {
   if (['units', 'vehicles'].includes(page)) return 'vehicles';
   if (page === 'machines') return 'machines';
-  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout', 'docs'].includes(page)) { const u = unitById(a); return EQUIPMENT_GROUPS.includes(u?.checklist_group) ? 'shop' : u?.category === 'machine' ? 'machines' : 'vehicles'; }
+  if (['unit', 'checkout', 'use', 'service', 'history', 'liftout', 'docs', 'due'].includes(page)) { const u = unitById(a); return EQUIPMENT_GROUPS.includes(u?.checklist_group) ? 'shop' : u?.category === 'machine' ? 'machines' : 'vehicles'; }
   if (['out', 'checkin', 'trip', 'unhook', 'hookup', 'liftin'].includes(page)) return 'out';
   if (['more', 'owner', 'owner-unit', 'owner-add', 'password'].includes(page)) return 'more';
   if (page && page.startsWith('shop')) return 'shop';
@@ -373,6 +373,7 @@ function viewUnit(id) {
     ${actions}
     <div id="lastphoto"></div>
     <div class="btns"><a class="btn secondary" href="#/service/${u.id}">Log service</a><a class="btn secondary" href="#/history/${u.id}">History</a></div>
+    ${items.length ? `<a class="btn secondary" href="#/due/${u.id}">Change when something is due</a>` : ''}
     ${svc.length ? `<h2>Service schedule</h2><div class="card">${svc.map(row).join('')}</div>` : ''}
     ${chk.length ? `<h2>Regular checks</h2><div class="card">${chk.map(row).join('')}</div>` : ''}
     ${rec.length ? `<h2>Replacement records</h2><div class="card">${rec.map((s) => `<a class="row" href="#/service/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
@@ -773,6 +774,56 @@ async function viewLogService(unitId, itemId) {
   };
 }
 
+// ---------- Change when a service is due (hand-set; normal schedule resumes once it's logged) ----------
+function scheduleText(s) {
+  const b = [];
+  if (s.interval_miles != null) b.push('every ' + num(s.interval_miles) + ' mi');
+  if (s.interval_hours != null) b.push('every ' + num(s.interval_hours) + ' h');
+  if (s.interval_days != null) b.push('every ' + num(s.interval_days) + ' days');
+  return b.length ? 'Normal schedule: ' + b.join(' or ') : 'No regular schedule (record only)';
+}
+function viewDue(unitId, itemId) {
+  const u = unitById(unitId); if (!u) return viewUnits();
+  const items = S.status.filter((s) => s.unit_id === u.id).sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }));
+  if (!itemId) {
+    setTitle('When is it due?', true);
+    $view.innerHTML = `<p class="muted" style="margin-top:0"><b>${esc(u.name)}</b>: tap an item to set when it's next due.</p>
+      <div class="card">${items.map((s) => `<a class="row" href="#/due/${u.id}/${s.service_item_id}"><div class="grow"><div class="t">${esc(s.name)}</div>
+        <div class="s">${s.status === 'record' ? 'Record only' : esc(dueText(s))}</div></div><span class="pill ${s.status}">${STATUS_LABEL[s.status]}</span></a>`).join('')}</div>`;
+    return;
+  }
+  const s = items.find((x) => x.service_item_id === itemId); if (!s) { location.hash = '#/due/' + u.id; return; }
+  setTitle('Next due', true);
+  $view.innerHTML = `<form id="f"><p class="muted" style="margin-top:0"><b>${esc(u.name)}: ${esc(s.name)}</b><br>
+      <span class="small">${esc(scheduleText(s))}${s.last_done_on ? ' · last done ' + fmtDate(s.last_done_on) : ''}</span><br>
+      <span class="small">Now: ${s.status === 'record' ? 'not scheduled' : esc(dueText(s))}</span></p>
+    <p class="small">Set when it's next due. Fill in any of these; whichever comes first counts. Once the service is logged, the normal schedule takes over again.</p>
+    <label for="dd">Due by date</label><input id="dd" type="date" value="${s.due_on || ''}">
+    ${u.tracks_miles ? `<label for="dm">Due at miles <span class="muted small">(now ${num(u.current_miles)})</span></label><input id="dm" type="number" inputmode="decimal" step="1" value="${s.due_miles ?? ''}">` : ''}
+    ${u.tracks_hours ? `<label for="dh">Due at hours <span class="muted small">(now ${num(u.current_hours)})</span></label><input id="dh" type="number" inputmode="decimal" step="0.1" value="${s.due_hours ?? ''}">` : ''}
+    <label for="dn">Why? <span class="muted small">(optional)</span></label><input id="dn" placeholder="e.g. mechanic said rotors have 5,000 mi left" value="${esc(s.override_note || '')}">
+    <button class="btn" type="submit">Save due date</button>
+    ${s.override_active ? '<button class="btn secondary" type="button" id="clr">Go back to the normal schedule</button>' : ''}</form>`;
+  const v = (id) => { const el = document.getElementById(id); return el && el.value !== '' ? el.value : null; };
+  document.getElementById('f').onsubmit = async (e) => {
+    e.preventDefault();
+    const on = v('dd'), mi = v('dm'), hr = v('dh');
+    if (!on && mi == null && hr == null) return toast('Fill in a date' + (u.tracks_miles ? ', miles' : '') + (u.tracks_hours ? ', hours' : ''));
+    const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+    const { error } = await sb.from('service_items').update({ override_due_on: on, override_due_miles: mi == null ? null : Number(mi), override_due_hours: hr == null ? null : Number(hr),
+      override_note: v('dn'), override_set_at: new Date().toISOString() }).eq('id', s.service_item_id);
+    if (error) { btn.disabled = false; return toast('Error: ' + error.message); }
+    toast('Due date saved'); S.loadedAt = 0; location.hash = '#/unit/' + u.id;
+  };
+  const clr = document.getElementById('clr');
+  if (clr) clr.onclick = async () => {
+    clr.disabled = true;
+    const { error } = await sb.from('service_items').update({ override_due_on: null, override_due_miles: null, override_due_hours: null, override_note: null, override_set_at: null }).eq('id', s.service_item_id);
+    if (error) { clr.disabled = false; return toast('Error: ' + error.message); }
+    toast('Back on the normal schedule'); S.loadedAt = 0; location.hash = '#/unit/' + u.id;
+  };
+}
+
 // ---------- History ----------
 async function viewHistory(unitId) {
   const u = unitById(unitId); if (!u) return viewUnits();
@@ -924,6 +975,6 @@ function viewOwnerAdd() {
 }
 
 // ---------- start ----------
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.6.0';
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 boot();
